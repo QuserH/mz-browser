@@ -58,7 +58,12 @@ export function getDefaultWindowConfig(): WindowConfig {
       devicePixelRatio: profile.devicePixelRatio,
       maxTouchPoints: generateRandomMaxTouchPoints(),
       fontFingerprint: 'random',
-      fontList: generateFontListConfig('random', defaultSystem),
+      fontList: generateFontListConfig(
+        'random',
+        defaultSystem,
+        false,
+        profile.platformVersion !== '10.0.0',
+      ),
       webrtc: 'disable',
       webglImage: 'random',
       webglInfo: 'random',

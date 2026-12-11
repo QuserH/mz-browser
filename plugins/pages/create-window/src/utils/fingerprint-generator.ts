@@ -3,7 +3,7 @@
  * 动态生成真实的浏览器指纹设置
  */
 
-import type { AdvancedFingerprintSettings, DeviceSettings, FingerprintMode, FontListConfig } from '../types';
+import type { AdvancedFingerprintSettings, DeviceSettings, FontListConfig } from '../types';
 import { pickDeviceSample, pickWindowsRelease, weightedChoice } from './device-samples';
 import { CREEPJS_FONT_LIST } from './creepjs-font-list';
 
@@ -116,11 +116,6 @@ export function generateDeviceProfile(): DeviceProfile {
   };
 }
 
-/** 生成随机指纹模式 */
-function generateFingerprintMode(): FingerprintMode {
-  return randomChoice<FingerprintMode>(['random', 'system']);
-}
-
 export function generateRandomMaxTouchPoints(): number {
   return 0;
 }
@@ -136,20 +131,25 @@ export function generateRandomFingerprintSettings(
     colorDepth: 24,
     devicePixelRatio: hardware.devicePixelRatio,
     maxTouchPoints: generateRandomMaxTouchPoints(),
-    fontFingerprint: generateFingerprintMode(),
-    fontList: generateFontListConfig('random', 'Windows'),
+    fontFingerprint: 'random',
+    fontList: generateFontListConfig(
+      'random',
+      'Windows',
+      false,
+      hardware.platformVersion !== '10.0.0',
+    ),
     webrtc: 'disable',
-    webglImage: generateFingerprintMode(),
-    webglInfo: generateFingerprintMode(),
+    webglImage: 'random',
+    webglInfo: 'random',
     webglVendor: hardware.vendor,
     webglRenderer: hardware.renderer,
-    webgpu: randomChoice<'webgl-match' | 'real' | 'disable'>(['webgl-match', 'disable']),
-    canvas: generateFingerprintMode(),
-    audioContext: generateFingerprintMode(),
-    speechVoices: generateFingerprintMode(),
-    doNotTrack: randomChoice([true, false]),
-    clientRects: generateFingerprintMode(),
-    mediaDevices: generateFingerprintMode(),
+    webgpu: 'webgl-match',
+    canvas: 'random',
+    audioContext: 'random',
+    speechVoices: 'random',
+    doNotTrack: false,
+    clientRects: 'random',
+    mediaDevices: 'random',
   };
 }
 
@@ -260,6 +260,17 @@ const DEFAULT_WINDOWS_FONTS = [
   'Yu Gothic',
 ];
 
+/**
+ * Windows 11 才自带的字体。Win10 的默认字体集里没有它们，所以只在
+ * platformVersion 不是 Win10（10.0.0）时加入白名单；否则一个声称 Win10
+ * 的环境却能探测到 Win11 专属字体，反而成了新的特征。
+ */
+const WIN11_FONTS = [
+  'Segoe UI Variable Text',
+  'Segoe UI Variable Display',
+  'Segoe UI Variable Small',
+];
+
 /** 装了 Office 之后常见的额外字体：随机带上其中几个，让不同环境的字体集合略有差异 */
 const OFFICE_EXTRA_FONTS = [
   'Century Gothic',
@@ -306,9 +317,14 @@ export const CHINESE_WINDOWS_FONTS = [
  * 生成随机字体列表：完整的 Windows 默认字体 + 随机几个 Office 常见字体；
  * includeChinese 为真时再整组加入中文 Windows 字体，其余部分的生成规则不变。
  */
-export function generateRandomFontList(includeChinese = false): string[] {
+export function generateRandomFontList(includeChinese = false, includeWin11 = false): string[] {
   const extras = shuffleArray(OFFICE_EXTRA_FONTS).slice(0, randomInt(0, 5));
-  const base = [...DEFAULT_WINDOWS_FONTS, ...(includeChinese ? CHINESE_WINDOWS_FONTS : []), ...extras];
+  const base = [
+    ...DEFAULT_WINDOWS_FONTS,
+    ...(includeWin11 ? WIN11_FONTS : []),
+    ...(includeChinese ? CHINESE_WINDOWS_FONTS : []),
+    ...extras,
+  ];
   return base;
 }
 
@@ -319,15 +335,16 @@ export function generateRandomFontList(includeChinese = false): string[] {
  */
 export function generateFontListConfig(
   mode: 'system' | 'random' | 'ua-match',
-  system: string = 'Windows',
+  _system: string = 'Windows',
   includeChinese = false,
+  includeWin11 = false,
 ): FontListConfig {
   if (mode === 'system') {
     return { mode: 'system', fonts: [] };
   }
 
   if (mode === 'random') {
-    return { mode: 'random', fonts: generateRandomFontList(includeChinese), includeChinese };
+    return { mode: 'random', fonts: generateRandomFontList(includeChinese, includeWin11), includeChinese };
   }
 
   // ua-match 模式：返回完整的 CreepJS 检测列表
