@@ -2,6 +2,8 @@ use crate::infrastructure::{
     proxy::{client::build_proxy_client, detector, types::IpInfo},
     runtime::FingerprintConfig,
 };
+use serde_json::Value;
+use std::collections::HashSet;
 
 use super::{
     language::infer_language_from_country_code,
@@ -19,6 +21,80 @@ fn automatic_geolocation(config: &FingerprintConfig) -> bool {
         .geolocation
         .as_deref()
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("ip"))
+}
+
+/// Windows 自带的中文字体。前端创建环境时为了不给西文身份塞中文字体，
+/// 字体白名单默认不包含它们；当语言解析成中文（通常来自出口国家）时，
+/// 在启动前补回白名单，否则页面用宽度探测会看到一个"没有正黑体/雅黑"的 Windows。
+const CHINESE_WINDOWS_FONTS: &[&str] = &[
+    "Microsoft YaHei",
+    "Microsoft YaHei UI",
+    "微软雅黑",
+    "SimSun",
+    "宋体",
+    "NSimSun",
+    "新宋体",
+    "SimHei",
+    "黑体",
+    "KaiTi",
+    "楷体",
+    "FangSong",
+    "仿宋",
+    "DengXian",
+    "等线",
+    "Microsoft JhengHei",
+    "Microsoft JhengHei UI",
+    "微软正黑体",
+    "MingLiU",
+    "PMingLiU",
+    "DFKai-SB",
+];
+
+fn is_chinese_language(language: Option<&str>) -> bool {
+    language.is_some_and(|language| {
+        let language = language.trim().to_ascii_lowercase();
+        language == "zh" || language.starts_with("zh-") || language.starts_with("zh_")
+    })
+}
+
+/// 语言是中文（通常由出口国家推断）时，确保字体白名单里有中文 Windows 字体。
+/// `fonts` 为空或 mode=system 表示不限制字体，这时什么都不用做。
+fn ensure_chinese_fonts(config: &mut FingerprintConfig) {
+    // 这些是 Windows 的字体名；macOS / Linux 身份有自己的字体列表。
+    if matches!(config.platform.as_deref(), Some("macOS") | Some("Linux")) {
+        return;
+    }
+    let language = config
+        .language
+        .as_deref()
+        .or(config.interface_language.as_deref());
+    if !is_chinese_language(language) {
+        return;
+    }
+    let Some(Value::Object(font_list)) = config.font_list.as_mut() else {
+        return;
+    };
+    if font_list.get("mode").and_then(Value::as_str) == Some("system") {
+        return;
+    }
+    let Some(Value::Array(fonts)) = font_list.get_mut("fonts") else {
+        return;
+    };
+    // 空数组 = 不限制字体，不能把它变成只含中文字体的白名单。
+    if fonts.is_empty() {
+        return;
+    }
+    let mut known: HashSet<String> = fonts
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_lowercase)
+        .collect();
+    for font in CHINESE_WINDOWS_FONTS {
+        if known.insert(font.to_lowercase()) {
+            fonts.push(Value::String((*font).to_string()));
+        }
+    }
+    font_list.insert("includeChinese".into(), Value::Bool(true));
 }
 
 /// 提前做好的出口检测结果（启动时和内核校验同时做）
@@ -63,11 +139,14 @@ pub(super) async fn resolve_network_fingerprint(
         if config.interface_language.is_none() {
             config.interface_language = config.language.clone();
         }
+        ensure_chinese_fonts(config);
         return Ok(None);
     }
 
     let info = exit_info(proxy, prefetched).await?;
     apply_network_info(config, &info)?;
+    // 语言可能是刚从出口国家推断出来的；中文身份补回中文字体白名单。
+    ensure_chinese_fonts(config);
     Ok(Some(info.ip.trim().to_string()).filter(|ip| !ip.is_empty()))
 }
 
@@ -250,5 +329,103 @@ mod tests {
         explicit.geolocation = None;
         let mut failed = Some(Err("代理不可用".to_string()));
         assert!(resolve_network_fingerprint(&mut explicit, None, &mut failed).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_taiwan_exit_resolves_chinese_language_and_adds_chinese_fonts() {
+        // 代理指向一个不存在的端口：使用预取结果，不再发起检测
+        let proxy = ProxyConfig {
+            host: "127.0.0.1".into(),
+            port: 9,
+            proxy_type: "socks5".into(),
+            username: None,
+            password: None,
+        };
+        let mut config = config();
+        config.font_list = Some(serde_json::json!({
+            "mode": "random",
+            "fonts": ["Arial"],
+            "includeChinese": false
+        }));
+        let mut prefetched = Some(Ok(info("TW", "Asia/Taipei")));
+        resolve_network_fingerprint(&mut config, Some(&proxy), &mut prefetched)
+            .await
+            .unwrap();
+        assert_eq!(config.language.as_deref(), Some("zh-TW"));
+        let fonts = config.font_list.unwrap()["fonts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        assert!(fonts.iter().any(|font| font == "Microsoft JhengHei"));
+    }
+
+    #[test]
+    fn chinese_language_adds_chinese_fonts_to_the_whitelist() {
+        let mut config: FingerprintConfig = serde_json::from_value(serde_json::json!({
+            "language": "zh-TW",
+            "font_list": {
+                "mode": "random",
+                "fonts": ["Arial", "Segoe UI"],
+                "includeChinese": false
+            }
+        }))
+        .unwrap();
+        ensure_chinese_fonts(&mut config);
+        let font_list = config.font_list.unwrap();
+        assert_eq!(font_list["includeChinese"], serde_json::json!(true));
+        let fonts = font_list["fonts"].as_array().unwrap();
+        assert!(fonts
+            .iter()
+            .any(|font| font.as_str() == Some("Microsoft JhengHei")));
+        assert!(fonts
+            .iter()
+            .any(|font| font.as_str() == Some("Microsoft YaHei")));
+        assert_eq!(
+            fonts
+                .iter()
+                .filter(|font| font.as_str() == Some("Arial"))
+                .count(),
+            1,
+            "existing fonts must not be duplicated"
+        );
+    }
+
+    #[test]
+    fn non_chinese_language_keeps_the_font_list_unchanged() {
+        let original = serde_json::json!({
+            "language": "en-US",
+            "font_list": {"mode": "random", "fonts": ["Arial"], "includeChinese": false}
+        });
+        let mut config: FingerprintConfig = serde_json::from_value(original.clone()).unwrap();
+        ensure_chinese_fonts(&mut config);
+        assert_eq!(config.font_list.unwrap(), original["font_list"]);
+    }
+
+    #[test]
+    fn macos_identity_is_not_given_windows_chinese_fonts() {
+        let original = serde_json::json!({
+            "language": "zh-TW",
+            "platform": "macOS",
+            "font_list": {"mode": "random", "fonts": ["Arial"], "includeChinese": false}
+        });
+        let mut config: FingerprintConfig = serde_json::from_value(original.clone()).unwrap();
+        ensure_chinese_fonts(&mut config);
+        assert_eq!(config.font_list.unwrap(), original["font_list"]);
+    }
+
+    #[test]
+    fn an_empty_font_list_is_not_turned_into_a_chinese_only_whitelist() {
+        let mut config: FingerprintConfig = serde_json::from_value(serde_json::json!({
+            "language": "zh-CN",
+            "font_list": {"mode": "random", "fonts": [], "includeChinese": false}
+        }))
+        .unwrap();
+        ensure_chinese_fonts(&mut config);
+        let font_list = config.font_list.unwrap();
+        assert_eq!(font_list["fonts"], serde_json::json!([]));
+        assert_eq!(font_list["includeChinese"], serde_json::json!(false));
     }
 }
