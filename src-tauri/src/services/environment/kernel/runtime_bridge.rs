@@ -591,7 +591,9 @@ fn clamp_window_position(
     let Some((screen_width, screen_height)) = screen else {
         return (x, y);
     };
-    let (width, height) = parse_pair(window_size).unwrap_or((0, 0));
+    // 没有 --window-size 时 Chrome 用默认约 800x600；解析失败也按这个算，
+    // 不能退回 (0,0)，否则位置上限会变成整块屏幕，窗口可能被放到屏外。
+    let (width, height) = parse_pair(window_size).unwrap_or((800, 600));
     let max_x = (screen_width - width).max(0);
     let max_y = (screen_height - height).max(0);
     (x.clamp(0, max_x), y.clamp(0, max_y))
