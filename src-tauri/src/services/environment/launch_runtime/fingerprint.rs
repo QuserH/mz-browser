@@ -18,7 +18,7 @@ pub(super) fn build_fingerprint_config(config: Option<&Value>) -> FingerprintCon
         timezone: get_string(&basic_settings, "timezone"),
         geolocation_prompt: get_string(&basic_settings, "geolocationPrompt"),
         geolocation: get_json_string(&basic_settings, "geolocation"),
-        platform: get_string_from_map(&window_info, "system"),
+        platform: normalize_platform(get_string_from_map(&window_info, "system")),
         platform_version: platform_version_for(&window_info),
         user_agent: get_string_from_map(&window_info, "userAgent"),
         // 创建时定下的 Client Hints 完整版本号；启动时再核对一次主版本（见 launch_runtime/mod.rs）
@@ -84,6 +84,34 @@ fn get_string(source: &Option<serde_json::Map<String, Value>>, key: &str) -> Opt
         .map(ToOwned::to_owned)
 }
 
+/// Sec-CH-UA-Platform / navigator.userAgentData.platform 的取值只有固定几个
+/// （"Windows"、"macOS"、"Linux"、"Android"、"Chrome OS"），真实 Chrome 不会返回别的。
+/// 旧版本软件把 system 存成 "Windows 10"/"Windows 11"，原样透传会让
+/// navigator.userAgentData.platform 和 Sec-CH-UA-Platform 头出现这两个字符串——
+/// 一个真实 Chrome 不可能发出的值。这里统一归一化，其余未知值原样保留。
+fn normalize_platform(system: Option<String>) -> Option<String> {
+    let value = system?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = if lower.starts_with("windows") {
+        "Windows"
+    } else if lower.starts_with("mac") || lower == "osx" || lower == "os x" {
+        "macOS"
+    } else if lower.starts_with("linux") {
+        "Linux"
+    } else if lower.starts_with("android") {
+        "Android"
+    } else if lower.starts_with("chrome os") || lower.starts_with("chromeos") {
+        "Chrome OS"
+    } else {
+        trimmed
+    };
+    Some(mapped.to_string())
+}
+
 /// Sec-CH-UA-Platform-Version 的 Windows 取值（见界面的 device-samples.ts）
 const WINDOWS_PLATFORM_VERSIONS: [&str; 4] = ["10.0.0", "13.0.0", "15.0.0", "19.0.0"];
 /// 非 Windows 身份没有存自己系统的版本号时用：macOS 15 Sequoia、Linux 内核 6.8
@@ -97,7 +125,11 @@ fn platform_version_for(window_info: &serde_json::Map<String, Value>) -> Option<
     let own_or = |default: &str| {
         Some(stored.clone().filter(|version| !WINDOWS_PLATFORM_VERSIONS.contains(&version.as_str())).unwrap_or_else(|| default.to_string()))
     };
-    match window_info.get("system").and_then(Value::as_str) {
+    match normalize_platform(
+        window_info.get("system").and_then(Value::as_str).map(str::to_owned),
+    )
+    .as_deref()
+    {
         Some("macOS") => own_or(DEFAULT_MACOS_PLATFORM_VERSION),
         Some("Linux") => own_or(DEFAULT_LINUX_PLATFORM_VERSION),
         _ => stored,
@@ -166,7 +198,7 @@ pub(super) fn with_device_id(renderer: &str) -> String {
 
 #[cfg(test)]
 mod device_id_tests {
-    use super::{build_fingerprint_config, normalize_gpu_name, with_device_id, GPU_DEVICE_IDS};
+    use super::{build_fingerprint_config, normalize_gpu_name, normalize_platform, with_device_id, GPU_DEVICE_IDS};
 
     #[test]
     fn every_identity_reports_a_version_of_its_own_system() {
@@ -187,6 +219,23 @@ mod device_id_tests {
     #[test]
     fn table_is_sorted_for_binary_search() {
         assert!(GPU_DEVICE_IDS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn platform_values_are_normalized_to_client_hint_vocabulary() {
+        let platform = |system: Option<&str>| {
+            normalize_platform(system.map(str::to_owned))
+        };
+        assert_eq!(platform(Some("Windows")).as_deref(), Some("Windows"));
+        assert_eq!(platform(Some("Windows 10")).as_deref(), Some("Windows"));
+        assert_eq!(platform(Some("Windows 11")).as_deref(), Some("Windows"));
+        assert_eq!(platform(Some(" windows ")).as_deref(), Some("Windows"));
+        assert_eq!(platform(Some("macOS")).as_deref(), Some("macOS"));
+        assert_eq!(platform(Some("Mac OS X")).as_deref(), Some("macOS"));
+        assert_eq!(platform(Some("Linux")).as_deref(), Some("Linux"));
+        assert_eq!(platform(Some("Chrome OS")).as_deref(), Some("Chrome OS"));
+        assert_eq!(platform(Some("")).as_deref(), None);
+        assert_eq!(platform(None).as_deref(), None);
     }
 
     #[test]
