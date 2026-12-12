@@ -434,16 +434,26 @@ async fn prepare_start_request(
     );
 
     let display_id = fingerprint_config.as_ref().and_then(|config| config.env_id.clone());
-    let window_size = fingerprint_config.as_ref().and_then(|config| {
-        if let (Some(width), Some(height)) = (config.window_width, config.window_height) {
-            Some(format!("{},{}", width, height))
-        } else {
-            config.window_size.clone()
-        }
-    });
+    // MZ: 窗口是 Win32 实窗口，尺寸/位置只有通过 --window-size/--window-position 传进去才生效
+    // （内核 WindowSizer 里的收敛逻辑发生在指纹配置导入之前，且随后会被命令行参数覆盖）。
+    // 这里按指纹屏幕把尺寸夹到 availWidth/availHeight 以内：outerWidth/outerHeight 大于
+    // screen.height 是普通用户用鼠标拖不出来的状态，页面能据此看出分辨率是伪造的。
+    let screen = configured_screen_size(fingerprint_config.as_ref());
+    let window_size = fingerprint_config
+        .as_ref()
+        .and_then(|config| {
+            if let (Some(width), Some(height)) = (config.window_width, config.window_height) {
+                Some((width, height))
+            } else {
+                parse_pair(config.window_size.as_deref())
+            }
+        })
+        .map(|(width, height)| clamp_window_size(width, height, screen))
+        .map(|(width, height)| format!("{},{}", width, height));
 
     let window_position = if let Some(ctx) = AppContext::try_get() {
         let (x, y) = ctx.env_position_manager.allocate_position(&env_id).await;
+        let (x, y) = clamp_window_position(x, y, window_size.as_deref(), screen);
         Some(format!("{},{}", x, y))
     } else {
         None
@@ -545,6 +555,48 @@ fn parse_pair(value: Option<&str>) -> Option<(i32, i32)> {
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
 }
 
+/// 指纹配置里的屏幕分辨率（CSS 像素，与 `screen.width/height` 同单位）。
+fn configured_screen_size(config: Option<&FingerprintConfig>) -> Option<(i32, i32)> {
+    let value = config?.resolution.as_ref()?;
+    let width = value.get("width")?.as_i64()?;
+    let height = value.get("height")?.as_i64()?;
+    let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Windows 任务栏高度（CSS 像素），与内核 `Screen::availHeight()` 里的减法一致。
+const MZ_TASKBAR_HEIGHT: i32 = 40;
+
+fn clamp_window_size(width: i32, height: i32, screen: Option<(i32, i32)>) -> (i32, i32) {
+    let Some((screen_width, screen_height)) = screen else {
+        return (width, height);
+    };
+    let max_height = if screen_height > MZ_TASKBAR_HEIGHT * 2 {
+        screen_height - MZ_TASKBAR_HEIGHT
+    } else {
+        screen_height
+    };
+    (
+        width.clamp(1, screen_width),
+        height.clamp(1, max_height),
+    )
+}
+
+fn clamp_window_position(
+    x: i32,
+    y: i32,
+    window_size: Option<&str>,
+    screen: Option<(i32, i32)>,
+) -> (i32, i32) {
+    let Some((screen_width, screen_height)) = screen else {
+        return (x, y);
+    };
+    let (width, height) = parse_pair(window_size).unwrap_or((0, 0));
+    let max_x = (screen_width - width).max(0);
+    let max_y = (screen_height - height).max(0);
+    (x.clamp(0, max_x), y.clamp(0, max_y))
+}
+
 fn ensure_browser_user_data_dir(path: &std::path::Path) -> Result<()> {
     fs::create_dir_all(path)
         .map_err(|error| format!("无法创建浏览器用户数据目录 {}: {error}", path.display()))?;
@@ -602,6 +654,41 @@ mod tests {
         assert!(!webrtc_udp_relay_enabled(KernelEngine::Chromium, Some(&config("real")), Some(&socks5)));
         assert!(!webrtc_udp_relay_enabled(KernelEngine::Chromium, None, Some(&socks5)));
         assert!(!webrtc_udp_relay_enabled(KernelEngine::Gecko, Some(&replace), Some(&socks5)));
+    }
+
+    #[test]
+    fn window_size_is_clamped_to_the_spoofed_screen() {
+        use super::{clamp_window_position, clamp_window_size, configured_screen_size, FingerprintConfig};
+
+        let config: FingerprintConfig = serde_json::from_value(serde_json::json!({
+            "resolution": { "width": 1600, "height": 900 }
+        }))
+        .unwrap();
+        let screen = configured_screen_size(Some(&config));
+        assert_eq!(screen, Some((1600, 900)));
+
+        // 1000x1000 的窗口放到 1600x900 的屏幕：高度要扣掉 40px 任务栏。
+        assert_eq!(clamp_window_size(1000, 1000, screen), (1000, 860));
+        // 宽度也不许超过屏幕宽度。
+        assert_eq!(clamp_window_size(2560, 1440, screen), (1600, 860));
+        // 没有配置分辨率时原样返回。
+        assert_eq!(clamp_window_size(1000, 1000, None), (1000, 1000));
+
+        // 位置收敛到屏幕范围内（窗口右下角不越界）。
+        assert_eq!(
+            clamp_window_position(900, 700, Some("1000,860"), screen),
+            (600, 40)
+        );
+        assert_eq!(
+            clamp_window_position(10, 10, Some("1000,860"), screen),
+            (10, 10)
+        );
+        assert_eq!(clamp_window_position(10, 10, Some("1000,860"), None), (10, 10));
+
+        // resolution 不是对象（旧环境可能是字符串）时当作没有配置。
+        let legacy: FingerprintConfig =
+            serde_json::from_value(serde_json::json!({ "resolution": "1600x900" })).unwrap();
+        assert_eq!(configured_screen_size(Some(&legacy)), None);
     }
 }
 
